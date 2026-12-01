@@ -12,6 +12,8 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
@@ -377,6 +379,77 @@ def test_remove_all_messages():
     assert result == [
         _AnyIdHumanMessage(content="Updated hi there"),
     ]
+
+
+def test_remove_all_messages_then_merges_by_id():
+    left = [HumanMessage(content="Hello", id="1")]
+    right = [
+        RemoveMessage(id=REMOVE_ALL_MESSAGES),
+        AIMessage(content="v1", id="3"),
+        AIMessage(content="v2", id="3"),
+    ]
+    assert add_messages(left, right) == [AIMessage(content="v2", id="3")]
+
+
+def test_remove_all_messages_then_removes():
+    left = [HumanMessage(content="Hello", id="1")]
+    right = [
+        RemoveMessage(id=REMOVE_ALL_MESSAGES),
+        AIMessage(content="draft", id="d"),
+        RemoveMessage(id="d"),
+    ]
+    assert add_messages(left, right) == []
+
+    # the removed history can't be removed again, same as without the marker
+    with pytest.raises(ValueError, match="doesn't exist"):
+        add_messages(
+            left, [RemoveMessage(id=REMOVE_ALL_MESSAGES), RemoveMessage(id="1")]
+        )
+
+
+@pytest.mark.skipif(
+    condition=not ((CORE_MINOR == 3 and CORE_PATCH >= 11) or CORE_MINOR > 3),
+    reason="Requires langchain_core>=0.3.11.",
+)
+def test_remove_all_messages_applies_format():
+    image = {
+        "type": "image",
+        "source_type": "base64",
+        "data": "1234",
+        "mime_type": "image/jpeg",
+    }
+    left = [HumanMessage(content="old", id="old")]
+    right = [
+        RemoveMessage(id=REMOVE_ALL_MESSAGES),
+        HumanMessage(content=[image], id="img"),
+    ]
+    result = add_messages(left, right, format="langchain-openai")
+    assert len(result) == 1
+    assert result[0].content == [
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,1234"}}
+    ]
+
+
+def test_checkpoint_after_last_remove_all_keeps_only_reduced_suffix():
+    def reset(_: MessagesState):
+        return {
+            "messages": [
+                RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                RemoveMessage(id="already-cleared"),
+                RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                AIMessage(content="draft", id="answer"),
+                AIMessage(content="final", id="answer"),
+            ]
+        }
+
+    graph = StateGraph(MessagesState).add_node("reset", reset).add_edge(START, "reset")
+    app = graph.compile(checkpointer=InMemorySaver())
+    config: RunnableConfig = {"configurable": {"thread_id": "reset"}}
+    expected = [AIMessage(content="final", id="answer")]
+
+    result = app.invoke({"messages": [HumanMessage(content="old")]}, config)
+    assert result["messages"] == expected
+    assert app.get_state(config).values["messages"] == expected
 
 
 def test_push_messages_in_graph():
