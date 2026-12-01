@@ -12,6 +12,8 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
@@ -426,6 +428,28 @@ def test_remove_all_messages_applies_format():
     assert result[0].content == [
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,1234"}}
     ]
+
+
+def test_checkpoint_after_last_remove_all_keeps_only_reduced_suffix():
+    def reset(_: MessagesState):
+        return {
+            "messages": [
+                RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                RemoveMessage(id="already-cleared"),
+                RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                AIMessage(content="draft", id="answer"),
+                AIMessage(content="final", id="answer"),
+            ]
+        }
+
+    graph = StateGraph(MessagesState).add_node("reset", reset).add_edge(START, "reset")
+    app = graph.compile(checkpointer=InMemorySaver())
+    config: RunnableConfig = {"configurable": {"thread_id": "reset"}}
+    expected = [AIMessage(content="final", id="answer")]
+
+    result = app.invoke({"messages": [HumanMessage(content="old")]}, config)
+    assert result["messages"] == expected
+    assert app.get_state(config).values["messages"] == expected
 
 
 def test_push_messages_in_graph():
